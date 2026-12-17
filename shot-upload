@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Screenshot with Flameshot (annotate, press Enter) -> upload to your storage -> link on clipboard.
+# First run (or `shot-upload --setup`) opens a setup wizard.
+set -uo pipefail
+CONF="$HOME/.config/shot-upload.conf"
+REMOTE_NAME="shotupload"
+TITLE="Screenshot upload"
+SEP=$'\x1f'
+
+notify() { notify-send -i org.flameshot.Flameshot "$TITLE" "$1"; }
+err()    { zenity --error --title="$TITLE" --width=420 --text="$1" 2>/dev/null; }
+q()      { printf '%q' "$1"; }
+
+# ---------- upload ----------
+upload() {  # $1=file $2=name -> prints URL
+  local f=$1 name=$2 resp
+  case "${PROVIDER:-}" in
+    rclone)
+      rclone copyto "$f" "${RCLONE_REMOTE%/}/$name" ${RCLONE_FLAGS:-} 2>&1 >/dev/null | tail -1 >&2
+      [[ ${PIPESTATUS[0]} -eq 0 ]] || return 1
+      printf '%s/%s' "${PUBLIC_BASE_URL%/}" "$name" ;;
+    cloudinary)
+      resp=$(curl -sS -F "file=@$f" --form-string "upload_preset=$CLOUDINARY_PRESET" \
+        --form-string "public_id=${name%.png}" \
+        "https://api.cloudinary.com/v1_1/$CLOUDINARY_CLOUD/image/upload") || return 1
+      local url; url=$(jq -r '.secure_url // empty' <<<"$resp")
+      [[ -n "$url" ]] || { jq -r '.error.message // "unknown error"' <<<"$resp" >&2; return 1; }
+      printf '%s' "$url" ;;
+    *) echo "no provider configured" >&2; return 1 ;;
+  esac
+}
+
+randname() { echo "$(date +%Y%m%d-%H%M%S)-$(head -c 64 /dev/urandom | tr -dc 'a-z0-9' | head -c 12).png"; }
+
+# ---------- setup wizard ----------
+setup() {
+  local choice
+  choice=$(zenity --list --radiolist --title="$TITLE — setup" --width=520 --height=380 \
+    --text="Where should screenshots be uploaded?" \
+    --column="" --column="Provider" --column="Notes" \
+    TRUE  "Cloudflare R2"  "S3-compatible, free egress" \
+    FALSE "AWS S3"         "Amazon S3" \
+    FALSE "Backblaze B2"   "S3-compatible API" \
+    FALSE "Wasabi"         "S3-compatible" \
+    FALSE "MinIO"          "Self-hosted S3" \
+    FALSE "Other S3"       "Any S3-compatible endpoint" \
+    FALSE "Cloudinary"     "Image CDN (unsigned upload preset)" 2>/dev/null) || return 1
+
+  local tmpconf; tmpconf=$(mktemp)
+  if [[ "$choice" == "Cloudinary" ]]; then
+    local out cloud preset
+    out=$(zenity --forms --title="$TITLE — Cloudinary" --width=480 --separator="$SEP" \
+      --text="Cloudinary → Settings → Upload → Upload presets → add an <b>Unsigned</b> preset." \
+      --add-entry="Cloud name" --add-entry="Unsigned upload preset name" 2>/dev/null) || return 1
+    IFS="$SEP" read -r cloud preset <<<"$out"
+    [[ -n "$cloud" && -n "$preset" ]] || { err "Both fields are required."; return 1; }
+    { echo "PROVIDER=cloudinary"; echo "CLOUDINARY_CLOUD=$(q "$cloud")"; echo "CLOUDINARY_PRESET=$(q "$preset")"; } >"$tmpconf"
+  else
+    local hint prov out ak sk ep region bucket folder pub
+    case "$choice" in
+      "Cloudflare R2") prov=Cloudflare; hint="Endpoint: https://&lt;ACCOUNT_ID&gt;.r2.cloudflarestorage.com · Region: auto\nPublic URL: your bucket's r2.dev URL or custom domain (enable Public access on the bucket)." ;;
+      "AWS S3")        prov=AWS;        hint="Endpoint can be left empty. Region e.g. eu-central-1.\nBucket must allow public read (bucket policy) for links to work." ;;
+      "Backblaze B2")  prov=Other;      hint="Endpoint e.g. https://s3.us-west-004.backblazeb2.com · use an Application Key.\nBucket must be Public." ;;
+      "Wasabi")        prov=Wasabi;     hint="Endpoint e.g. https://s3.eu-central-1.wasabisys.com" ;;
+      "MinIO")         prov=Minio;      hint="Endpoint e.g. https://minio.example.com · bucket needs anonymous read policy." ;;
+      *)               prov=Other;      hint="Any S3-compatible service." ;;
+    esac
+    out=$(zenity --forms --title="$TITLE — $choice" --width=560 --separator="$SEP" \
+      --text="$hint\n\nLeave <i>Public base URL</i> empty to use a default where possible." \
+      --add-entry="Access key ID" --add-password="Secret access key" \
+      --add-entry="Endpoint URL" --add-entry="Region" \
+      --add-entry="Bucket" --add-entry="Folder (optional, e.g. screens)" \
+      --add-entry="Public base URL" 2>/dev/null) || return 1
+    IFS="$SEP" read -r ak sk ep region bucket folder pub <<<"$out"
+    [[ -n "$ak" && -n "$sk" && -n "$bucket" ]] || { err "Access key, secret and bucket are required."; return 1; }
+    [[ "$prov" == AWS || -n "$ep" ]] || { err "Endpoint URL is required for $choice."; return 1; }
+    [[ "$prov" == Cloudflare && -z "$region" ]] && region=auto
+    folder=${folder#/}; folder=${folder%/}
+    if [[ -z "$pub" ]]; then
+      if [[ "$prov" == AWS ]]; then pub="https://$bucket.s3.${region:-us-east-1}.amazonaws.com"
+      else pub="${ep%/}/$bucket"; fi
+      [[ -n "$folder" ]] && pub="$pub/$folder"
+    fi
+    args=(provider="$prov" access_key_id="$ak" secret_access_key="$sk" no_check_bucket=true)
+    [[ -n "$ep" ]] && args+=(endpoint="$ep")
+    [[ -n "$region" ]] && args+=(region="$region")
+    rclone config delete "$REMOTE_NAME" >/dev/null 2>&1
+    rclone config create "$REMOTE_NAME" s3 "${args[@]}" --non-interactive >/dev/null 2>&1 \
+      || { err "Could not create rclone remote."; return 1; }
+    chmod 600 "$HOME/.config/rclone/rclone.conf" 2>/dev/null
+    { echo "PROVIDER=rclone"
+      echo "RCLONE_REMOTE=$(q "$REMOTE_NAME:$bucket${folder:+/$folder}")"
+      echo "PUBLIC_BASE_URL=$(q "${pub%/}")"
+      echo "RCLONE_FLAGS=\"\""; } >"$tmpconf"
+  fi
+
+  # test upload before saving
+  ( source "$tmpconf"
+    t=$(mktemp --suffix=.png)
+    base64 -d >"$t" <<<'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+    errf=$(mktemp)
+    url=$(upload "$t" "setup-test-$(randname)" 2>"$errf"); rc=$?
+    rm -f "$t"
+    if [[ $rc -ne 0 ]]; then err "Test upload failed:\n\n$(tail -3 "$errf")"; rm -f "$errf"; exit 1; fi
+    rm -f "$errf"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$url")
+    if [[ "$code" != 200 ]]; then
+      zenity --question --title="$TITLE" --width=500 \
+        --text="Upload worked, but the public link returned HTTP $code:\n$url\n\nThe bucket may not be public or the Public base URL is wrong.\nSave settings anyway?" 2>/dev/null || exit 1
+    fi
+    exit 0 ) || { rm -f "$tmpconf"; return 1; }
+
+  mv "$tmpconf" "$CONF"; chmod 600 "$CONF"
+  zenity --info --title="$TITLE" --width=420 \
+    --text="All set! ($choice)\n\nPress Super+Shift+U, annotate, then press Enter.\nThe link will be copied to your clipboard.\n\nRe-run setup anytime: shot-upload --setup" 2>/dev/null
+}
+
+# ---------- main ----------
+if [[ "${1:-}" == "--setup" ]]; then setup; exit $?; fi
+[[ -f "$CONF" ]] && source "$CONF"
+if [[ -z "${PROVIDER:-}" ]]; then setup || exit 1; source "$CONF"; fi
+
+tmp=$(mktemp --suffix=.png); trap 'rm -f "$tmp"' EXIT
+flameshot gui --raw >"$tmp" 2>/dev/null
+[[ -s "$tmp" ]] || exit 0   # cancelled
+
+errf=$(mktemp)
+if url=$(upload "$tmp" "$(randname)" 2>"$errf"); then
+  printf '%s' "$url" | wl-copy
+  notify "Link copied: $url"
+else
+  notify "Upload failed: $(tail -1 "$errf")"
+fi
+rm -f "$errf"

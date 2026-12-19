@@ -1,7 +1,9 @@
 # shot-upload
 
-Screenshot → annotate → upload to **your own storage** → link copied to clipboard.
-Built on [Flameshot](https://flameshot.org) for Ubuntu / GNOME (Wayland & X11).
+Screenshot → upload to **your own storage** → link copied to clipboard.
+For Ubuntu / GNOME on Wayland. Uses GNOME's own area selection, so it works on every monitor,
+even with different scales (e.g. 100% external + 125% laptop). Annotating is done with
+[Gradia](https://github.com/AlexanderVanhee/Gradia).
 
 ## Install
 
@@ -13,9 +15,12 @@ curl -fsSL https://raw.githubusercontent.com/questbibek/shot-upload/main/install
 
 | Keys | Action |
 |---|---|
-| `Print` | Flameshot (annotate, copy, save, Imgur) |
-| `Super+Shift+S` | Flameshot |
-| `Super+Shift+U` | Screenshot → annotate → **Enter** → upload → link on clipboard |
+| `Print` | GNOME screenshot (area / window / screen, copied to clipboard and saved to `~/Pictures/Screenshots`) |
+| `Super+Shift+S` | Gradia: select an area, then annotate (arrows, text, blur…), copy or save |
+| `Super+Shift+U` | Select an area → upload → link on clipboard |
+
+Earlier versions used Flameshot, whose selection only works on one monitor under Wayland with
+mixed scaling. Re-running the installer removes its shortcuts and autostart entry.
 
 ## Providers
 
